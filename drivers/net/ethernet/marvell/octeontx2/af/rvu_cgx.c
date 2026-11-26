@@ -1383,6 +1383,13 @@ int rvu_mbox_handler_cgx_set_link_mode(struct rvu *rvu,
 
 	rsp->status = cgx_set_link_mode(cgxd, req->args, linkmodes,
 					cgx_idx, lmac);
+	if (rsp->status) {
+		err = rvu_nix_tl1_xoff_clear(rvu, req->hdr.pcifunc);
+		if (err)
+			dev_warn(rvu->dev,
+				 "tl1 sw_xoff clear unsuccessful, cgx=%d lmac=%d\n",
+				 cgx_idx, lmac);
+	}
 	return 0;
 }
 
