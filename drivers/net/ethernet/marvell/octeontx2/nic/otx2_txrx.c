@@ -6,6 +6,8 @@
  */
 
 #include <linux/etherdevice.h>
+#include <linux/moduleparam.h>
+#include <linux/ptp_classify.h>
 #include <net/ip.h>
 #include <net/tso.h>
 #include <linux/bpf.h>
@@ -1184,6 +1186,53 @@ static bool otx2_ptp_is_sync(struct sk_buff *skb, int *offset, bool *udp_csum_cr
 	return is_sync;
 }
 
+/* L2 E2E-TC ABI v1. AF_PACKET SO_MARK carries the ingress nanoseconds
+ * within a second. The two high bits distinguish this from a local Sync.
+ * The application must forward within one second and use a shared PHC.
+ */
+static unsigned int ptp_tc_onestep = 1;
+module_param(ptp_tc_onestep, uint, 0444);
+MODULE_PARM_DESC(ptp_tc_onestep, "L2 transparent clock SO_MARK ABI version");
+
+static bool otx2_tc_event(const struct sk_buff *skb, int *offset)
+{
+	const struct ethhdr *eth = (const struct ethhdr *)skb->data;
+	const struct ptp_header *ptp;
+	unsigned int pos = ETH_HLEN;
+	__be16 proto;
+	u8 type;
+
+	if ((skb->mark >> 30) != 3 ||
+	    (skb->mark & GENMASK(29, 0)) >= NSEC_PER_SEC ||
+	    skb_headlen(skb) < ETH_HLEN)
+		return false;
+
+	proto = eth->h_proto;
+	while (eth_type_vlan(proto) && pos < ETH_HLEN + 2 * VLAN_HLEN) {
+		const struct vlan_hdr *vh;
+
+		if (skb_headlen(skb) < pos + VLAN_HLEN)
+			return false;
+		vh = (const struct vlan_hdr *)(skb->data + pos);
+		proto = vh->h_vlan_encapsulated_proto;
+		pos += VLAN_HLEN;
+	}
+	if (proto != htons(ETH_P_1588) || skb_headlen(skb) < pos + 44)
+		return false;
+
+	ptp = (const struct ptp_header *)(skb->data + pos);
+	type = ptp->tsmt & 0xf;
+	if ((ptp->ver & 0xf) != 2 || type > 1 ||
+	    ntohs(ptp->message_length) < 44 ||
+	    ntohs(ptp->message_length) > skb->len - pos)
+		return false;
+
+	/* The descriptor addresses the frame after VLAN insertion. */
+	*offset = pos + offsetof(struct ptp_header, correction) +
+		  (skb_vlan_tag_present(skb) ? VLAN_HLEN : 0);
+	return true;
+}
+
 static void otx2_set_txtstamp(struct otx2_nic *pfvf, struct sk_buff *skb,
 			      struct otx2_snd_queue *sq, int *offset)
 {
@@ -1198,6 +1247,15 @@ static void otx2_set_txtstamp(struct otx2_nic *pfvf, struct sk_buff *skb,
 
 	if (unlikely(!skb_shinfo(skb)->gso_size &&
 		     (skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP))) {
+		/* Preserve the upstream originTimestamp and twoStepFlag. */
+		if (unlikely((pfvf->flags & OTX2_FLAG_PTP_ONESTEP_SYNC) &&
+			     pfvf->pdev->device == PCI_DEVID_OCTEONTX2_RVU_VF &&
+			     ptp_tc_onestep == 1 && otx2_tc_event(skb, &ptp_offset))) {
+			iova = sq->timestamps->iova + sq->head * sizeof(u64);
+			otx2_sqe_add_mem(sq, offset, NIX_SENDMEMALG_E_SETTSTMP,
+					 iova, ptp_offset, skb->mark & GENMASK(29, 0), false);
+			return;
+		}
 		if (unlikely(pfvf->flags & OTX2_FLAG_PTP_ONESTEP_SYNC &&
 			     otx2_ptp_is_sync(skb, &ptp_offset, &udp_csum_crt))) {
 			origin_tstamp = (struct ptpv2_tstamp *)

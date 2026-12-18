@@ -359,6 +359,8 @@ struct rvu_pfvf {
 	unsigned long flags;
 	struct  sdp_node_info *sdp_info;
 	u8	tl1_rr_prio; /* RR PRIORITY set by PF */
+	u16	vf_strict_tl2; /* TL2 index promoted to STRICT prio 0 for CGX VF */
+	bool	vf_strict_tl2_valid;
 	u8	esw_rules; /* Rules installed by ESW */
 	u8	hw_prio;   /* Hw priority of default rules */
 	struct sdp_config	sdp_cfg;
@@ -1452,5 +1454,8 @@ u16 rvu_get_msix_offset(struct rvu *rvu, struct rvu_pfvf *pfvf, int blkaddr,
 			int lf);
 void __rvu_flr_handler(struct rvu *rvu, u16 pcifunc);
 u16 rvu_rep_get_vlan_id(struct rvu *rvu, u16 pcifunc);
+
+bool rvu_is_vf_no_bcast(u16 pcifunc);
+bool rvu_is_vf_tx_strict(u16 pcifunc);
 
 #endif /* RVU_H */

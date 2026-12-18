@@ -1266,9 +1266,11 @@ static void npc_enadis_default_entries(struct rvu *rvu, u16 pcifunc,
 	}
 
 	/* Nothing to do for VFs, on platforms where pkt replication
-	 * is not supported
+	 * is not supported or when this VF is opted out of broadcast MCE.
 	 */
-	if ((pcifunc & RVU_PFVF_FUNC_MASK) && !rvu->hw->cap.nix_rx_multicast)
+	if ((pcifunc & RVU_PFVF_FUNC_MASK) &&
+	    (!rvu->hw->cap.nix_rx_multicast ||
+	     (enable && rvu_is_vf_no_bcast(pcifunc))))
 		return;
 
 	/* add/delete pf_func to broadcast MCE list */

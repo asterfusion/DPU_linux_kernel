@@ -2897,6 +2897,24 @@ static int nix_txschq_free(struct rvu *rvu, u16 pcifunc)
 		for (schq = 0; schq < txsch->schq.max; schq++) {
 			if (TXSCH_MAP_FUNC(txsch->pfvf_map[schq]) != pcifunc)
 				continue;
+			if (lvl == NIX_TXSCH_LVL_TL2 && is_vf(pcifunc)) {
+				struct rvu_pfvf *parent_pf = &rvu->pf[rvu_get_pf(pcifunc)];
+
+				if (parent_pf->vf_strict_tl2_valid &&
+				    parent_pf->vf_strict_tl2 == schq) {
+					int tl1 = nix_get_tx_link(rvu, pcifunc);
+					u64 tl1_topo;
+
+					tl1_topo = rvu_read64(rvu, blkaddr,
+							      NIX_AF_TL1X_TOPOLOGY(tl1));
+					tl1_topo &= ~GENMASK_ULL(39, 32);
+					rvu_write64(rvu, blkaddr,
+						    NIX_AF_TL1X_TOPOLOGY(tl1),
+						    tl1_topo);
+					parent_pf->vf_strict_tl2_valid = false;
+					parent_pf->vf_strict_tl2 = 0;
+				}
+			}
 			nix_reset_tx_schedule(rvu, blkaddr, lvl, schq);
 			rvu_free_rsrc(&txsch->schq, schq);
 			txsch->pfvf_map[schq] = TXSCH_MAP(0, NIX_TXSCHQ_FREE);
@@ -2970,6 +2988,24 @@ static int nix_txschq_free_one(struct rvu *rvu,
 	}
 
 	nix_reset_tx_schedule(rvu, blkaddr, lvl, schq);
+
+	if (lvl == NIX_TXSCH_LVL_TL2 && is_vf(pcifunc)) {
+		struct rvu_pfvf *parent_pf = &rvu->pf[rvu_get_pf(pcifunc)];
+
+		if (parent_pf->vf_strict_tl2_valid &&
+		    parent_pf->vf_strict_tl2 == schq) {
+			int tl1 = nix_get_tx_link(rvu, pcifunc);
+			u64 tl1_topo;
+
+			tl1_topo = rvu_read64(rvu, blkaddr,
+					      NIX_AF_TL1X_TOPOLOGY(tl1));
+			tl1_topo &= ~GENMASK_ULL(39, 32);
+			rvu_write64(rvu, blkaddr,
+				    NIX_AF_TL1X_TOPOLOGY(tl1), tl1_topo);
+			parent_pf->vf_strict_tl2_valid = false;
+			parent_pf->vf_strict_tl2 = 0;
+		}
+	}
 
 	/* Free the resource */
 	rvu_free_rsrc(&txsch->schq, schq);
@@ -3242,8 +3278,92 @@ int rvu_mbox_handler_nix_txschq_cfg(struct rvu *rvu,
 		    schq_regbase <= NIX_AF_TL1X_GREEN_BYTES(0)) {
 			schq = TXSCHQ_IDX(reg, TXSCHQ_IDX_SHIFT);
 			mutex_lock(&rvu->rsrc_lock);
+			if (!is_vf(pcifunc) &&
+			    schq_regbase == NIX_AF_TL1X_TOPOLOGY(0)) {
+				struct rvu_pfvf *pfvf = &rvu->pf[rvu_get_pf(pcifunc)];
+
+				if (pfvf->vf_strict_tl2_valid) {
+					u8 rr_prio = (regval >> 1) & 0xF;
+
+					if (!rr_prio || rr_prio == 0xF)
+						rr_prio = pfvf->tl1_rr_prio ?
+							  pfvf->tl1_rr_prio :
+							  TXSCH_TL1_DFLT_RR_PRIO;
+					regval &= ~(GENMASK_ULL(39, 32) | GENMASK_ULL(4, 1));
+					regval |= ((u64)pfvf->vf_strict_tl2 << 32) |
+						  ((u64)rr_prio << 1);
+				}
+			}
 			pfvf_map[schq] = TXSCH_SET_FLAG(pfvf_map[schq],
 							NIX_TXSCHQ_CFG_DONE);
+			mutex_unlock(&rvu->rsrc_lock);
+		}
+
+		/* Keep PF TL2 on DWRR prio while a CGX VF holds STRICT prio 0 */
+		if (!is_vf(pcifunc) &&
+		    req->lvl == NIX_TXSCH_LVL_TL2 &&
+		    schq_regbase == NIX_AF_TL2X_SCHEDULE(0)) {
+			struct rvu_pfvf *pfvf = &rvu->pf[rvu_get_pf(pcifunc)];
+
+			mutex_lock(&rvu->rsrc_lock);
+			if (pfvf->vf_strict_tl2_valid &&
+			    !((regval >> 24) & 0xF)) {
+				u8 rr_prio = pfvf->tl1_rr_prio ?
+					     pfvf->tl1_rr_prio :
+					     TXSCH_TL1_DFLT_RR_PRIO;
+
+				regval &= ~GENMASK_ULL(27, 24);
+				regval |= ((u64)rr_prio << 24);
+			}
+			mutex_unlock(&rvu->rsrc_lock);
+		}
+
+		/* Promote selected CGX VF TL2 to STRICT prio 0 under shared TL1 */
+		if (rvu_is_vf_tx_strict(pcifunc) &&
+		    is_pf_cgxmapped(rvu, rvu_get_pf(pcifunc)) &&
+		    req->lvl == NIX_TXSCH_LVL_TL2 &&
+		    schq_regbase == NIX_AF_TL2X_SCHEDULE(0)) {
+			struct rvu_pfvf *parent_pf = &rvu->pf[rvu_get_pf(pcifunc)];
+			u16 parent_pf_func = pcifunc & ~RVU_PFVF_FUNC_MASK;
+			int tl1 = nix_get_tx_link(rvu, pcifunc);
+
+			schq = TXSCHQ_IDX(reg, TXSCHQ_IDX_SHIFT);
+			mutex_lock(&rvu->rsrc_lock);
+			if (!parent_pf->vf_strict_tl2_valid ||
+			    parent_pf->vf_strict_tl2 == schq) {
+				u64 tl1_topo = rvu_read64(rvu, blkaddr,
+							  NIX_AF_TL1X_TOPOLOGY(tl1));
+				u8 rr_prio = (tl1_topo >> 1) & 0xF;
+				struct nix_txsch *tl2_txsch = &nix_hw->txsch[NIX_TXSCH_LVL_TL2];
+				int q;
+
+				if (!rr_prio || rr_prio == 0xF)
+					rr_prio = parent_pf->tl1_rr_prio ?
+						  parent_pf->tl1_rr_prio :
+						  TXSCH_TL1_DFLT_RR_PRIO;
+				/* Move parent PF TL2s to DWRR rr_prio so VF holds sole STRICT 0 */
+				for (q = 0; q < tl2_txsch->schq.max; q++) {
+					u64 pf_sched;
+
+					if (TXSCH_MAP_FUNC(tl2_txsch->pfvf_map[q]) != parent_pf_func)
+						continue;
+					pf_sched = rvu_read64(rvu, blkaddr,
+							      NIX_AF_TL2X_SCHEDULE(q));
+					if (((pf_sched >> 24) & 0xF) != rr_prio) {
+						pf_sched &= ~GENMASK_ULL(27, 24);
+						pf_sched |= ((u64)rr_prio << 24);
+						rvu_write64(rvu, blkaddr,
+							    NIX_AF_TL2X_SCHEDULE(q), pf_sched);
+					}
+				}
+				tl1_topo &= ~(GENMASK_ULL(39, 32) | GENMASK_ULL(4, 1));
+				tl1_topo |= ((u64)schq << 32) | ((u64)rr_prio << 1);
+				rvu_write64(rvu, blkaddr,
+					    NIX_AF_TL1X_TOPOLOGY(tl1), tl1_topo);
+				parent_pf->vf_strict_tl2 = schq;
+				parent_pf->vf_strict_tl2_valid = true;
+				regval &= ~GENMASK_ULL(27, 24);
+			}
 			mutex_unlock(&rvu->rsrc_lock);
 		}
 
@@ -3858,6 +3978,11 @@ static int nix_update_mce_rule(struct rvu *rvu, u16 pcifunc,
 
 	/* skip multicast pkt replication for AF's VFs & SDP links */
 	if (is_lbk_vf(rvu, pcifunc) || is_sdp_pfvf(pcifunc))
+		return 0;
+
+	/* Opt out selected CGX VFs from broadcast MCE replication */
+	if (add && type == NIXLF_BCAST_ENTRY &&
+	    rvu_is_vf_no_bcast(pcifunc))
 		return 0;
 
 	if (!hw->cap.nix_rx_multicast)
@@ -6962,7 +7087,7 @@ int rvu_mbox_handler_nix_tl1_rr_prio(struct rvu *rvu,
 	u16 pcifunc = req->hdr.pcifunc;
 	int blkaddr, nixlf, schq, err;
 	struct rvu_pfvf *pfvf;
-	u16 regval;
+	u64 regval;
 
 	err = nix_get_nixlf(rvu, pcifunc, &nixlf, &blkaddr);
 	if (err)

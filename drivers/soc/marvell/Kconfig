@@ -66,6 +66,14 @@ config OCTEONTX2_PCI_CONSOLE_TRACE
 
 	  If you are unsure about this, say N here.
 
+config SYNCE_RCLK
+	tristate "CN10K SyncE recovered clock selectors"
+	depends on ARM64 && HAVE_ARM_SMCCC && SYSFS
+	default n
+	help
+	  Expose PHY and SerDes recovered clock selectors under
+	  /sys/kernel/synce.
+
 config MRVL_PHY_DIAGNOSTICS
 	tristate "Marvell PHY diagnostics debugfs driver"
 	default m
