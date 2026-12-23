@@ -10,12 +10,24 @@
 
 #include "rvu.h"
 #include "cgx.h"
+#include "cgx_sfp_phy.h"
+
 /**
  * struct lmac - per lmac locks and properties
  * @wq_cmd_cmplt:	waitq to keep the process blocked until cmd completion
  * @cmd_lock:		Lock to serialize the command interface
  * @resp:		command response
- * @link_info:		link related information
+ * @link_lock:		protect firmware and reported link snapshots
+ * @fw_link_info:	host link reported by firmware
+ * @link_info:		effective link reported to PFs
+ * @sfp_i2c_np:		optional SFP mux channel
+ * @sfp_i2c:		referenced channel adapter
+ * @sfp_lock:		serialize split reads and module detection
+ * @sfp_poll_work:	queue a copper link check
+ * @sfp_phy_type:	cached module classification
+ * @sfp_detect_retries: timed identification retries for this host link
+ * @sfp_generation:	host link generation
+ * @sfp_probed_generation: generation of the last module probe
  * @mac_to_index_bmap:	Mac address to CGX table index mapping
  * @rx_fc_pfvf_bmap:    Receive flow control enabled netdev mapping
  * @tx_fc_pfvf_bmap:    Transmit flow control enabled netdev mapping
@@ -34,7 +46,17 @@ struct lmac {
 	/* Lock to serialize the command interface */
 	struct mutex cmd_lock;
 	u64 resp;
+	spinlock_t link_lock;
+	struct cgx_link_user_info fw_link_info;
 	struct cgx_link_user_info link_info;
+	struct device_node *sfp_i2c_np;
+	struct i2c_adapter *sfp_i2c;
+	struct mutex sfp_lock;
+	struct delayed_work sfp_poll_work;
+	enum cgx_sfp_phy_type sfp_phy_type;
+	u8 sfp_detect_retries;
+	u32 sfp_generation;
+	u32 sfp_probed_generation;
 	struct rsrc_bmap mac_to_index_bmap;
 	struct rsrc_bmap rx_fc_pfvf_bmap;
 	struct rsrc_bmap tx_fc_pfvf_bmap;

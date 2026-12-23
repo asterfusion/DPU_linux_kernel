@@ -126,6 +126,9 @@ enum LMAC_TYPE {
 };
 
 struct cgx_link_event {
+	u32 sfp_generation;
+	bool snapshot;
+	bool sfp_poll;
 	struct cgx_link_user_info link_uinfo;
 	u8 cgx_id;
 	u8 lmac_id;
