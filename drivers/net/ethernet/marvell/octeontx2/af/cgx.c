@@ -28,6 +28,8 @@
 #define CGX_RX_STAT_GLOBAL_INDEX	9
 
 static LIST_HEAD(cgx_list);
+/* Serialize queued SFP lookups with PCI removal. */
+static DEFINE_MUTEX(cgx_list_lock);
 
 /* Convert firmware speed encoding to user format(Mbps) */
 static const u32 cgx_speed_mbps[CGX_LINK_SPEED_MAX] = {
@@ -184,6 +186,22 @@ void *cgx_get_pdata(int cgx_id)
 	return NULL;
 }
 
+struct lmac *cgx_sfp_lock_port(struct cgx *cgx, u8 cgx_id, u8 lmac_id)
+{
+	struct lmac *lmac = NULL;
+
+	mutex_lock(&cgx_list_lock);
+	if (cgx && cgx_get_pdata(cgx_id) == cgx) {
+		lmac = lmac_pdata(lmac_id, cgx);
+		if (lmac && lmac->sfp_i2c_np)
+			mutex_lock(&lmac->sfp_lock);
+		else
+			lmac = NULL;
+	}
+	mutex_unlock(&cgx_list_lock);
+	return lmac;
+}
+
 void cgx_lmac_write(int cgx_id, int lmac_id, u64 offset, u64 val)
 {
 	struct cgx *cgx_dev = cgx_get_pdata(cgx_id);
@@ -252,11 +270,14 @@ int cgx_get_link_info(void *cgxd, int lmac_id,
 		      struct cgx_link_user_info *linfo)
 {
 	struct lmac *lmac = lmac_pdata(lmac_id, cgxd);
+	unsigned long flags;
 
 	if (!lmac)
 		return -ENODEV;
 
+	spin_lock_irqsave(&lmac->link_lock, flags);
 	*linfo = lmac->link_info;
+	spin_unlock_irqrestore(&lmac->link_lock, flags);
 	return 0;
 }
 
@@ -1311,6 +1332,8 @@ static void set_mod_args(struct cgx_set_link_mode_args *args,
 	 */
 	cgx_mode = find_first_bit((unsigned long *)&mode,
 				  CGX_MODE_MAX);
+	args->speed = speed;
+	args->duplex = duplex;
 	args->mode = mode;
 	mode_baseidx = cgx_mode - 41;
 	if (mode_baseidx >= 0) {
@@ -1551,8 +1574,9 @@ static inline void cgx_link_change_handler(u64 lstat,
 {
 	struct cgx_link_user_info *linfo;
 	struct cgx *cgx = lmac->cgx;
-	struct cgx_link_event event;
+	struct cgx_link_event event = {};
 	struct device *dev;
+	bool sfp_10g;
 	int err_type;
 
 	dev = &cgx->pdev->dev;
@@ -1563,12 +1587,26 @@ static inline void cgx_link_change_handler(u64 lstat,
 	event.cgx_id = cgx->cgx_id;
 	event.lmac_id = lmac->lmac_id;
 
-	/* update the local copy of link status */
-	lmac->link_info = event.link_uinfo;
-	linfo = &lmac->link_info;
-
-	if (err_type == CGX_ERR_SPEED_CHANGE_INVALID)
-		return;
+	linfo = &event.link_uinfo;
+	sfp_10g = lmac->sfp_i2c_np && linfo->lmac_type_id == LMAC_MODE_10G_R;
+	if (lmac->sfp_i2c_np) {
+		if (err_type == CGX_ERR_SPEED_CHANGE_INVALID)
+			return;
+		spin_lock(&lmac->link_lock);
+		if (linfo->link_up != lmac->fw_link_info.link_up ||
+		    linfo->lmac_type_id != lmac->fw_link_info.lmac_type_id)
+			lmac->sfp_generation++;
+		event.sfp_generation = lmac->sfp_generation;
+		lmac->fw_link_info = *linfo;
+		spin_unlock(&lmac->link_lock);
+	} else {
+		spin_lock(&lmac->link_lock);
+		lmac->link_info = *linfo;
+		lmac->fw_link_info = *linfo;
+		spin_unlock(&lmac->link_lock);
+		if (err_type == CGX_ERR_SPEED_CHANGE_INVALID)
+			return;
+	}
 
 	/* Ensure callback doesn't get unregistered until we finish it */
 	spin_lock(&lmac->event_cb_lock);
@@ -1580,6 +1618,8 @@ static inline void cgx_link_change_handler(u64 lstat,
 			dev_err(dev, "cgx port %d:%d Link error %d\n",
 				cgx->cgx_id, lmac->lmac_id, err_type);
 		}
+		if (sfp_10g)
+			goto err;
 		dev_info(dev, "cgx port %d:%d Link is %s %d Mbps\n",
 			 cgx->cgx_id, lmac->lmac_id,
 			 linfo->link_up ? "UP" : "DOWN", linfo->speed);
@@ -1667,6 +1707,23 @@ static irqreturn_t cgx_fwi_event_handler(int irq, void *data)
 
 /* APIs for PHY management using CGX firmware interface */
 
+/* Caller holds event_cb_lock. Drop link_lock before queueing the event. */
+static void cgx_sfp_post_fw_status(struct lmac *lmac)
+{
+	struct cgx_link_event event = {
+		.cgx_id = lmac->cgx->cgx_id,
+		.lmac_id = lmac->lmac_id,
+	};
+
+	spin_lock(&lmac->link_lock);
+	event.link_uinfo = lmac->fw_link_info;
+	event.sfp_generation = lmac->sfp_generation;
+	spin_unlock(&lmac->link_lock);
+
+	if (event.link_uinfo.lmac_type[0] && lmac->event_cb.notify_link_chg)
+		lmac->event_cb.notify_link_chg(&event, lmac->event_cb.data);
+}
+
 /* callback registration for hardware events like link change */
 int cgx_lmac_evh_register(struct cgx_event_cb *cb, void *cgxd, int lmac_id)
 {
@@ -1677,7 +1734,11 @@ int cgx_lmac_evh_register(struct cgx_event_cb *cb, void *cgxd, int lmac_id)
 	if (!lmac)
 		return -ENODEV;
 
+	spin_lock_irq(&lmac->event_cb_lock);
 	lmac->event_cb = *cb;
+	if (lmac->sfp_i2c_np)
+		cgx_sfp_post_fw_status(lmac);
+	spin_unlock_irq(&lmac->event_cb_lock);
 
 	return 0;
 }
@@ -1696,6 +1757,8 @@ int cgx_lmac_evh_unregister(void *cgxd, int lmac_id)
 	lmac->event_cb.notify_link_chg = NULL;
 	lmac->event_cb.data = NULL;
 	spin_unlock_irqrestore(&lmac->event_cb_lock, flags);
+	if (lmac->sfp_i2c_np)
+		cancel_delayed_work_sync(&lmac->sfp_poll_work);
 
 	return 0;
 }
@@ -1725,12 +1788,16 @@ int cgx_set_link_mode(void *cgxd, struct cgx_set_link_mode_args args,
 		      int cgx_id, int lmac_id)
 {
 	struct cgx *cgx = cgxd;
+	u32 speed = args.speed;
+	u8 duplex = args.duplex;
 	u64 req = 0, resp;
+	struct lmac *lmac;
 	u8 bit;
 
 	if (!cgx)
 		return -ENODEV;
 
+	lmac = lmac_pdata(lmac_id, cgx);
 	for_each_set_bit(bit, args.advertising,
 			 __ETHTOOL_LINK_MODE_MASK_NBITS)
 		otx2_map_ethtool_link_modes(bit, &args);
@@ -1743,6 +1810,15 @@ int cgx_set_link_mode(void *cgxd, struct cgx_set_link_mode_args args,
 		/* Update ownership */
 		linkmodes->advertised_link_modes_own = CGX_CMD_OWN_FIRMWARE;
 		args.mode = GENMASK_ULL(41, 0);
+	}
+
+	/* SFP advertising describes the host mode, independent of copper speed. */
+	if (!lmac || !lmac->sfp_i2c_np || !args.mode) {
+		args.speed = speed;
+		args.duplex = duplex;
+	} else if (args.multimode) {
+		args.speed = SPEED_UNKNOWN;
+		args.duplex = 0;
 	}
 
 	req = FIELD_SET(CMDREG_ID, CGX_CMD_MODE_CHANGE, req);
@@ -1776,7 +1852,10 @@ int cgx_set_fec(u64 fec, int cgx_id, int lmac_id)
 	if (err)
 		return err;
 
+	spin_lock_irq(&lmac->link_lock);
 	lmac->link_info.fec = FIELD_GET(RESP_LINKSTAT_FEC, resp);
+	lmac->fw_link_info.fec = lmac->link_info.fec;
+	spin_unlock_irq(&lmac->link_lock);
 
 	/* Reset stale fec counters */
 	if (fec == lmac->link_info.fec) {
@@ -2082,6 +2161,8 @@ static int cgx_lmac_init(struct cgx *cgx)
 		init_waitqueue_head(&lmac->wq_cmd_cmplt);
 		mutex_init(&lmac->cmd_lock);
 		spin_lock_init(&lmac->event_cb_lock);
+		spin_lock_init(&lmac->link_lock);
+		cgx_sfp_phy_init(lmac);
 		err = cgx_configure_interrupt(cgx, lmac, lmac->lmac_id, false);
 		if (err)
 			goto err_bitmap_free;
@@ -2107,6 +2188,7 @@ static int cgx_lmac_init(struct cgx *cgx)
 	return cgx_lmac_verify_fwi_version(cgx);
 
 err_bitmap_free:
+	cgx_sfp_phy_exit(lmac);
 	rvu_free_bitmap(&lmac->tx_fc_pfvf_bmap);
 err_rx_fc_bmap_free:
 	rvu_free_bitmap(&lmac->rx_fc_pfvf_bmap);
@@ -2136,6 +2218,7 @@ static int cgx_lmac_exit(struct cgx *cgx)
 			continue;
 		cgx->mac_ops->mac_pause_frm_config(cgx, lmac->lmac_id, false);
 		cgx_configure_interrupt(cgx, lmac, lmac->lmac_id, true);
+		cgx_sfp_phy_exit(lmac);
 		kfree(lmac->mac_to_index_bmap.bmap);
 		kfree(lmac->name);
 		kfree(lmac);
@@ -2335,8 +2418,9 @@ static int cgx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto err_free_irq_vectors;
 	}
 
+	mutex_lock(&cgx_list_lock);
 	list_add(&cgx->cgx_list, &cgx_list);
-
+	mutex_unlock(&cgx_list_lock);
 
 	cgx_populate_features(cgx);
 
@@ -2349,8 +2433,10 @@ static int cgx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	return 0;
 
 err_release_lmac:
-	cgx_lmac_exit(cgx);
+	mutex_lock(&cgx_list_lock);
 	list_del(&cgx->cgx_list);
+	mutex_unlock(&cgx_list_lock);
+	cgx_lmac_exit(cgx);
 err_free_irq_vectors:
 	pci_free_irq_vectors(pdev);
 err_release_regions:
@@ -2368,8 +2454,10 @@ static void cgx_remove(struct pci_dev *pdev)
 	if (!cgx)
 		return;
 
-	cgx_lmac_exit(cgx);
+	mutex_lock(&cgx_list_lock);
 	list_del(&cgx->cgx_list);
+	mutex_unlock(&cgx_list_lock);
+	cgx_lmac_exit(cgx);
 	pci_free_irq_vectors(pdev);
 	pci_release_regions(pdev);
 	pci_disable_device(pdev);

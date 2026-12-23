@@ -240,7 +240,7 @@ static int rvu_cgx_send_link_info(int cgx_id, int lmac_id, struct rvu *rvu)
 	unsigned long flags;
 	int err;
 
-	qentry = kmalloc(sizeof(*qentry), GFP_KERNEL);
+	qentry = kzalloc(sizeof(*qentry), GFP_KERNEL);
 	if (!qentry)
 		return -ENOMEM;
 
@@ -248,6 +248,7 @@ static int rvu_cgx_send_link_info(int cgx_id, int lmac_id, struct rvu *rvu)
 	spin_lock_irqsave(&rvu->cgx_evq_lock, flags);
 	err = cgx_get_link_info(rvu_cgx_pdata(cgx_id, rvu), lmac_id,
 				&qentry->link_event.link_uinfo);
+	qentry->link_event.snapshot = true;
 	qentry->link_event.cgx_id = cgx_id;
 	qentry->link_event.lmac_id = lmac_id;
 	if (err) {
@@ -285,7 +286,8 @@ static int cgx_lmac_postevent(struct cgx_link_event *event, void *data)
 	return 0;
 }
 
-static void cgx_notify_pfs(struct cgx_link_event *event, struct rvu *rvu)
+static void cgx_notify_pfs(struct cgx_link_event *event, struct rvu *rvu,
+			   bool clear_xoff, bool notify)
 {
 	struct cgx_link_user_info *linfo;
 	struct cgx_link_info_msg *msg;
@@ -306,13 +308,16 @@ static void cgx_notify_pfs(struct cgx_link_event *event, struct rvu *rvu)
 		clear_bit(pfid, &pfmap);
 
 		/* clear TL1 sw_xoff */
-		if (linfo->link_up) {
+		if (clear_xoff) {
 			err = rvu_nix_tl1_xoff_clear(rvu, pfid << RVU_PFVF_PF_SHIFT);
 			if (err)
 				dev_warn(rvu->dev,
 					 "tl1 sw_xoff clear unsuccessful, cgx=%d lmac=%d\n",
 					 event->cgx_id, event->lmac_id);
 		}
+
+		if (!notify)
+			continue;
 
 		/* check if notification is enabled */
 		if (!test_bit(pfid, &rvu->pf_notify_bmap)) {
@@ -348,6 +353,7 @@ static void cgx_evhandler_task(struct work_struct *work)
 	struct rvu *rvu = container_of(work, struct rvu, cgx_evh_work);
 	struct cgx_evq_entry *qentry;
 	struct cgx_link_event *event;
+	bool clear_xoff, notify;
 	unsigned long flags;
 
 	do {
@@ -364,8 +370,11 @@ static void cgx_evhandler_task(struct work_struct *work)
 
 		event = &qentry->link_event;
 
-		/* process event */
-		cgx_notify_pfs(event, rvu);
+		/* Keep TL1 handling tied to the host link. */
+		clear_xoff = !event->sfp_poll && event->link_uinfo.link_up;
+		notify = cgx_sfp_resolve_link_event(rvu, event, &clear_xoff);
+		if (notify || clear_xoff)
+			cgx_notify_pfs(event, rvu, clear_xoff, notify);
 		kfree(qentry);
 	} while (1);
 }
@@ -1383,6 +1392,13 @@ int rvu_mbox_handler_cgx_set_link_mode(struct rvu *rvu,
 
 	rsp->status = cgx_set_link_mode(cgxd, req->args, linkmodes,
 					cgx_idx, lmac);
+	if (rsp->status) {
+		err = rvu_nix_tl1_xoff_clear(rvu, req->hdr.pcifunc);
+		if (err)
+			dev_warn(rvu->dev,
+				 "tl1 sw_xoff clear unsuccessful, cgx=%d lmac=%d\n",
+				 cgx_idx, lmac);
+	}
 	return 0;
 }
 
