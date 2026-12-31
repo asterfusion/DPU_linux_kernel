@@ -59,6 +59,48 @@ static char *kpu_profile; /* KPU profile name */
 module_param(kpu_profile, charp, 0000);
 MODULE_PARM_DESC(kpu_profile, "KPU profile name string");
 
+#define RVU_MAX_OPT_VFS 64
+
+static u16 rvu_vf_no_bcast_funcs[RVU_MAX_OPT_VFS];
+static int rvu_vf_no_bcast_cnt;
+module_param_array_named(vf_no_bcast_list, rvu_vf_no_bcast_funcs, ushort,
+			 &rvu_vf_no_bcast_cnt, 0644);
+MODULE_PARM_DESC(vf_no_bcast_list,
+		 "Comma-separated VF pcifunc list (e.g. 0x801) excluded from broadcast MCE");
+
+static u16 rvu_vf_tx_strict_funcs[RVU_MAX_OPT_VFS];
+static int rvu_vf_tx_strict_cnt;
+module_param_array_named(vf_tx_strict_list, rvu_vf_tx_strict_funcs, ushort,
+			 &rvu_vf_tx_strict_cnt, 0644);
+MODULE_PARM_DESC(vf_tx_strict_list,
+		 "Comma-separated VF pcifunc list (e.g. 0x801) assigned TL2 STRICT prio 0");
+
+bool rvu_is_vf_no_bcast(u16 pcifunc)
+{
+	int i;
+
+	if (!(pcifunc & RVU_PFVF_FUNC_MASK))
+		return false;
+	for (i = 0; i < rvu_vf_no_bcast_cnt; i++) {
+		if (rvu_vf_no_bcast_funcs[i] == pcifunc)
+			return true;
+	}
+	return false;
+}
+
+bool rvu_is_vf_tx_strict(u16 pcifunc)
+{
+	int i;
+
+	if (!(pcifunc & RVU_PFVF_FUNC_MASK))
+		return false;
+	for (i = 0; i < rvu_vf_tx_strict_cnt; i++) {
+		if (rvu_vf_tx_strict_funcs[i] == pcifunc)
+			return true;
+	}
+	return false;
+}
+
 static void rvu_setup_hw_capabilities(struct rvu *rvu)
 {
 	struct rvu_hwinfo *hw = rvu->hw;

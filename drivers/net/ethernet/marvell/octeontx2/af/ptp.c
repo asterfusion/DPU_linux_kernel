@@ -77,6 +77,11 @@ enum atomic_opcode {
 static struct ptp *first_ptp_block;
 static const struct pci_device_id ptp_id_table[];
 
+static int ptp_ext_clk_gpio = -1;
+module_param(ptp_ext_clk_gpio, int, 0444);
+MODULE_PARM_DESC(ptp_ext_clk_gpio,
+		 "External PTP clock GPIO pin (-1: use internal sclk, >=0: GPIO pin)");
+
 static bool is_ptp_dev_cnf10ka(struct ptp *ptp)
 {
 	return ptp->pdev->subsystem_device == PCI_SUBSYS_DEVID_CNF10K_A_PTP;
@@ -414,11 +419,15 @@ void ptp_start(struct rvu *rvu, u64 sclk, u32 ext_clk_freq, u32 extts)
 	/* Enable PTP clock */
 	clock_cfg = readq(ptp->reg_base + PTP_CLOCK_CFG);
 
-	if (ext_clk_freq) {
+	if (ext_clk_freq && ptp_ext_clk_gpio >= 0) {
 		ptp->clock_rate = ext_clk_freq;
 		/* Set GPIO as PTP clock source */
 		clock_cfg &= ~PTP_CLOCK_CFG_EXT_CLK_IN_MASK;
+		clock_cfg |= FIELD_PREP(PTP_CLOCK_CFG_EXT_CLK_IN_MASK,
+					ptp_ext_clk_gpio);
 		clock_cfg |= PTP_CLOCK_CFG_EXT_CLK_EN;
+	} else {
+		clock_cfg &= ~PTP_CLOCK_CFG_EXT_CLK_EN;
 	}
 
 	if (extts) {

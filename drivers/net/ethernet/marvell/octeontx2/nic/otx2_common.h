@@ -350,6 +350,7 @@ struct otx2_ptp {
 	struct delayed_work synctstamp_work;
 	u64 tstamp;
 	u32 base_ns;
+	u64 cycle_sample; /* Prefetched under mbox.lock for timecounter callbacks */
 };
 
 struct otx2_mac_table {
